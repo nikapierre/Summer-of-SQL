@@ -1,0 +1,36 @@
+--Appended Data using a cross join
+WITH APPEND_COVERT as (
+SELECT
+BRANCH
+,BRANCH_LONG/(180/pi()) as BRANCH_LONG_r
+,BRANCH_LAT/(180/pi()) as BRANCH_LAT_r
+,customer
+,address_long/(180/pi()) as address_long_r
+,address_lat/(180/pi())as address_lat_r
+FROM PD2023_WK11_DSB_BRANCHES
+CROSS JOIN PD2023_WK11_DSB_CUSTOMER_LOCATIONS
+ORDER BY BRANCH
+)
+--Calculate the distance using the newly converted lat,longs
+, DISTANCE_CALC AS (
+SELECT*
+,ROUND(
+3963 * acos((sin(BRANCH_LAT_r) * sin(address_lat_r)) + cos(BRANCH_LAT_r) * cos(address_lat_r) * cos(address_long_r - BRANCH_LONG_r))
+,2) as Distance
+,ROW_NUMBER() OVER(PARTITION BY customer ORDER BY distance ASC) as closest_branch
+,ROW_NUMBER() OVER (PARTITION BY BRANCH ORDER BY Distance ASC) as Customer_priority
+FROM APPEND_COVERT
+ORDER BY BRANCH, Customer_priority
+)
+--Call for all data where cloest branch = 1
+SELECT
+BRANCH
+,BRANCH_LONG_r
+,BRANCH_LAT_r
+,Distance
+,Customer_priority
+,customer
+,address_long_r
+,address_lat_r
+FROM DISTANCE_CALC
+WHERE closest_branch =1;
