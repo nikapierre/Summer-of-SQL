@@ -1,0 +1,178 @@
+-- First Will fill the years down
+-- For each row, Snowflake evaluates MAX(year) over every row from the start of the table up to and including the current row_num. MAX() skips NULL values, so as long as year increases monotonically (e.g., 2022 → NULL → NULL → 2023 → NULL), the running maximum stays equal to the most recent non-null value.
+
+ WITH YEAR_FILL AS (
+SELECT
+row_num
+,MAX(year) OVER(ORDER BY row_num) as year
+,date
+,bank_holiday
+FROM PD2023_WK12_UK_BANK_HOLIDAYS
+)
+, BANK_HOL AS(
+SELECT
+row_num
+,bank_holiday
+,DATE(date ||'-'|| year,'dd-Mon-YYYY') as date
+FROM YEAR_FILL
+WHERE date not like ''
+)
+--Will join the bank_hol data to the new_customers data on the date field
+--WIll use case to create reporting day flag
+
+,REPORTING_DAY_FLAG AS (
+SELECT
+DATE(NC.date,'DD/MM/YYYY') as Date
+,new_customers
+,DAYNAME(DATE(NC.date,'DD/MM/YYYY')) as DAY_OF_WEEK
+,BH.DATE as BANK_HOL
+,CASE
+WHEN LEFT(DAYNAME(DATE(NC.date,'DD/MM/YYYY')),1)='S' OR BH.DATE IS NOT NULL THEN 'No'
+ELSE 'Yes'
+END AS REPORT_FLAG
+FROM PD2023_WK12_NEW_CUSTOMERS NC
+LEFT JOIN BANK_HOL BH
+ON DATE(NC.date,'DD/MM/YYYY')=BH.DATE
+)
+--Idnetify all non-reporting days
+,NON_REPORTING AS (
+SELECT DISTINCT
+date as non_reporting_date
+FROM REPORTING_DAY_FLAG
+WHERE report_flag = 'No'
+)
+--Identify the closest reporting date for the non reporting dates
+--INNER JOIN ON NR.non_reporting_date < RD.date + WHERE report_flag = 'Yes'): Pairs each non-reporting date with every reporting date that comes strictly after it.
+--Min provides th earliest match 
+,REPORTING_LOOKUP AS (
+SELECT 
+non_reporting_date
+,MIN(date) as next_reporting_date
+FROM REPORTING_DAY_FLAG RD
+INNER JOIN NON_REPORTING NR 
+ON NR.non_reporting_date < RD.date
+WHERE report_flag = 'Yes'
+GROUP BY non_reporting_date
+)
+--Join this to the orignal reporting cte, and replace the non reporting dates with the next reporting date.
+--coalesce converts nulls to different columns.
+
+, UK_REPORTING AS (
+SELECT 
+COALESCE(next_reporting_date,date) as date
+,MONTHNAME(COALESCE(next_reporting_date,date)) || '-' || YEAR(COALESCE(next_reporting_date,date)) as month
+,SUM(new_customers) as new_customers
+FROM REPORTING_DAY_FLAG RD
+LEFT JOIN REPORTING_LOOKUP RL 
+ON RL.non_reporting_date = RD.date
+GROUP BY 1,2
+)
+--Will find maximum day and group by that month
+,UK_LAST_DAY AS (
+SELECT 
+month,
+MAX(date) as last_date
+FROM UK_REPORTING
+GROUP BY month
+)
+
+--Change reporting month to next, if last day of the month switch to the following month
+,UK_REPORTING_ADJ AS (
+SELECT 
+CASE 
+WHEN last_date IS NULL THEN MONTHNAME(date) || '-' || YEAR(date)
+ELSE MONTHNAME(DATEADD('month',1,date)) || '-' || YEAR(DATEADD('month',1,date))
+END  as reporting_month,
+date
+,ROW_NUMBER() OVER(PARTITION BY 
+(CASE 
+WHEN last_date IS NULL THEN MONTHNAME(date) || '-' || YEAR(date)
+ELSE MONTHNAME(DATEADD('month',1,date)) || '-' || YEAR(DATEADD('month',1,date))
+END) ORDER BY date
+) as reporting_day
+,new_customers as uk_new_customers
+FROM UK_REPORTING as UK
+LEFT JOIN UK_LAST_DAY as L on UK.date = L.last_date
+WHERE date < '2023-12-31'
+)
+---- Now look at ROI data, reformat ect
+,ROI_DATA AS (
+SELECT 
+reporting_month as roi_reporting_month,
+reporting_day as roi_reporting_day,
+new_customers as roi_new_customers,
+DATE(reporting_date,'DD/MM/YYYY') as roi_reporting_date
+FROM pd2023_wk12_roi_new_customers
+)
+-- mathcing uk and ireland dates
+,MATCHING_UK_DATES AS (
+SELECT 
+reporting_month,
+reporting_day,
+date as reporting_date,
+uk_new_customers,
+COALESCE(roi_new_customers,0) as roi_new_customers,
+roi_reporting_month
+FROM UK_REPORTING_ADJ as UK
+LEFT JOIN ROI_DATA as ROI on UK.date = ROI.roi_reporting_date
+)
+--Dates in ireland that do not match any in the UK, find next reporting uk date
+,ROI_DATA_ADJ AS (
+SELECT 
+roi_reporting_month,
+roi_reporting_day,
+roi_new_customers,
+roi_reporting_date,
+MIN(UK2.date) as next_uk_date
+FROM ROI_DATA as ROI
+LEFT JOIN UK_REPORTING_ADJ as UK on UK.date = ROI.roi_reporting_date
+LEFT JOIN UK_REPORTING_ADJ as UK2 on UK2.date > ROI.roi_reporting_date
+WHERE UK.date IS NULL
+GROUP BY 
+roi_reporting_month,
+roi_reporting_day,
+roi_new_customers,
+roi_reporting_date
+)
+--union dates that match and those that do not match
+,COMBINED AS (
+SELECT 
+reporting_month,
+reporting_day,
+date as reporting_date,
+0 as uk_new_customers,
+roi_new_customers,
+roi_reporting_month
+FROM ROI_DATA_ADJ as ROI
+INNER JOIN UK_REPORTING_ADJ as UK on UK.date = ROI.next_uk_date
+
+UNION ALL
+
+SELECT *
+FROM MATCHING_UK_DATES
+)
+
+--
+SELECT 
+CASE --to remove nulls
+WHEN roi_reporting_month IS NULL THEN 'x'
+WHEN LEFT(reporting_month,3) <> LEFT(roi_reporting_month,3) THEN 'x'
+ELSE '' 
+END as misalignment_flag,
+reporting_month,
+reporting_day,
+reporting_date,
+SUM(uk_new_customers) as uk_new_customers,
+SUM(roi_new_customers) as roi_new_customers,
+roi_reporting_month
+FROM COMBINED
+GROUP BY 
+CASE 
+WHEN roi_reporting_month IS NULL THEN 'x'
+WHEN LEFT(reporting_month,3) <> LEFT(roi_reporting_month,3) THEN 'x'
+ELSE '' 
+END,
+reporting_month,
+reporting_day,
+reporting_date,
+roi_reporting_month;
